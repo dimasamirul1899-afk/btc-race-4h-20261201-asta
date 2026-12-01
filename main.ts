@@ -216,6 +216,11 @@ function freshState(): State {
 
 const S: State = freshState();
 
+// Sell orders carry fresh client_ids (the harness rejects any reuse of a
+// buy's client_id as duplicate_client_id); this maps each sell's id back
+// to the lot it closes, so fills shrink the right lot.
+const pendingSells = new Map<string, string>();
+
 // ---------------------------------------------------------------------------
 // Line I/O: read newline-delimited JSON from stdin, write replies to stdout.
 // ---------------------------------------------------------------------------
@@ -330,7 +335,10 @@ function openLots(kind: LotKind): Lot[] {
 
 function reconcileFills(fills: Fill[], account: Account): void {
   for (const f of fills) {
-    if (f.status !== "filled") continue;
+    if (f.status !== "filled") {
+      pendingSells.delete(f.client_id);
+      continue;
+    }
     S.fillsThisBlock += 1;
     if (f.side === "buy") {
       const kind: LotKind = f.client_id.startsWith("m") ? "micro" : "alpha";
@@ -346,7 +354,9 @@ function reconcileFills(fills: Fill[], account: Account): void {
       });
       if (kind === "alpha") S.lastAlphaBuyBar = S.barIndex;
     } else {
-      const lot = S.lots.find((l) => l.id === f.client_id);
+      const lotId = pendingSells.get(f.client_id) ?? f.client_id;
+      pendingSells.delete(f.client_id);
+      const lot = S.lots.find((l) => l.id === lotId);
       if (lot) {
         const sold = toBig(f.qty);
         lot.qty = lot.qty > sold ? lot.qty - sold : ZERO;
@@ -451,9 +461,11 @@ function maybeAlphaExits(closeUsd: number, orders: Order[]): void {
     if (!lot.armed) continue;
     const trailLine = lot.peak * (1 - trailBps / 10000);
     if (closeUsd > trailLine) continue;
+    const sellId = nextClientId("s");
+    pendingSells.set(sellId, lot.id);
     orders.push({
       side: "sell",
-      client_id: lot.id,
+      client_id: sellId,
       symbol: S.symbol,
       qty: lot.qty.toString(),
       max_slippage_bps: 250,
@@ -521,9 +533,11 @@ function maybeMicroExits(closeUsd: number, closeUnits: bigint, orders: Order[]):
     const worth = valueQuoteUnits(lot.qty, closeUnits, S.qtyScale, S.priceScale, S.quoteScale);
     const emptiesAll = S.lots.length === 1;
     if (worth < S.minNotional && !emptiesAll) continue;
+    const sellId = nextClientId("s");
+    pendingSells.set(sellId, lot.id);
     orders.push({
       side: "sell",
-      client_id: lot.id,
+      client_id: sellId,
       symbol: S.symbol,
       qty: lot.qty.toString(),
       max_slippage_bps: 250,
